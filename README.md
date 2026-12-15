@@ -28,6 +28,105 @@
 
 ---
 
+## ที่มาของโค้ดและโครงสร้างโปรเจกต์ (Origin & Architecture)
+
+โปรเจกต์นี้พัฒนาต่อยอดจากแนวคิดการใช้ไลบรารีถอดรหัสบาร์โค้ดมาตรฐานเปิดอย่าง **[zxing/zxing](https://github.com/zxing/zxing)** ผ่านพอร์ต **`ZXing.Net`** บน `.NET 8` โดยออกแบบสถาปัตยกรรมเพื่อแก้ปัญหาหลักที่มักพบเมื่อนำกล้อง Webcam มาทำเป็นเครื่องสแกนบน Windows จริง ได้แก่:
+
+1. **ปัญหากล้องเสมือนแย่ง Index 0:** โปรแกรมทั่วไปที่เรียก `VideoCapture(0)` มักไปเปิด OBS Virtual Camera หรือ DroidCam แทนกล้องจริง จึงใช้ DirectShow COM อ่าน Device Metadata จริงและจัดลำดับความสำคัญ
+2. **ปัญหาหน้าต่างสแกนแย่ง Focus:** เมื่อกดคีย์ลัดแล้วเด้งหน้าต่างกล้องขึ้นมา เคอร์เซอร์มักหลุดจากช่อง Excel/POS จึงออกแบบ Overlay ด้วย `WS_EX_NOACTIVATE`
+3. **ปัญหาภาษาแป้นพิมพ์เพี้ยนเวลา Auto-Type:** `SendKeys` มักพิมพ์เพี้ยนเมื่อแป้นพิมพ์เป็นภาษาไทย จึงใช้ Win32 `SendInput` แบบ `KEYEVENTF_UNICODE` ส่งรหัส Unicode โดยตรง
+4. **ปัญหาแสงสะท้อนจากหน้าจอมือถือ:** เพิ่มขั้นตอน Grayscale + CLAHE Contrast Enhancement ใน Pass ที่ 2 ก่อนส่งให้ ZXing ถอดรหัส
+
+```text
+KOROkode/
+├── KoroQrScanner.sln
+├── KoroQrScanner/
+│   ├── Program.cs                        # Entry point, Single-Instance Mutex, Global Crash Logger, --list-cameras
+│   ├── Assets/app.ico                    # Multi-resolution application icon (16/32/48/256 px)
+│   ├── Models/
+│   │   ├── AppConfig.cs                  # การตั้งค่า Hotkey, กล้อง, OutputMode, Templates
+│   │   ├── CameraDeviceInfo.cs           # โครงสร้างข้อมูลกล้อง (Index, Name, DevicePath, DeviceType, PriorityScore)
+│   │   └── ParsedCodeResult.cs           # ผลลัพธ์หลัง Parse (CodeType, Fields, UniqueKey, Summary)
+│   ├── Services/
+│   │   ├── CameraDiscoveryService.cs     # DirectShow COM enumeration + Smart Primary Camera selection
+│   │   ├── QrDecoderService.cs           # ZXing.Net multi-pass decoder (Raw BGR24 + Grayscale CLAHE)
+│   │   ├── CodeParserService.cs          # EMVCo TLV / Thai Bank Slip / PromptPay / Bill Payment / Template engine
+│   │   ├── GlobalHotkeyService.cs        # Win32 RegisterHotKey ผ่าน hidden NativeWindow
+│   │   ├── AutoTypeService.cs            # Win32 SendInput (Unicode / Virtual Key) & Clipboard output
+│   │   ├── ConfigService.cs              # โหลด/บันทึก config.json และจัดการ Windows Startup Registry
+│   │   └── HistoryService.cs             # บันทึก history.json (500 รายการ) และตรวจจับการสแกนซ้ำ
+│   └── UI/
+│       ├── TrayApplicationContext.cs     # System Tray icon, Context Menu และตัวประสานงานหลัก
+│       ├── ScannerOverlayForm.cs         # หน้าต่างกล้องมุมขวาล่างแบบไม่แย่ง Focus (WS_EX_NOACTIVATE)
+│       └── MainSettingsForm.cs           # หน้าต่างตั้งค่า 4 แท็บ (Webcam, Hotkey, Parse & Field Output, History)
+└── KoroQrScanner.Tests/
+    ├── CameraDiscoveryServiceTests.cs    # ทดสอบการจัดลำดับกล้องหลักและ Auto-Fallback
+    ├── CodeParserServiceTests.cs         # ทดสอบการ Parse สลิปไทย, PromptPay, Bill Payment และ Template
+    └── QrDecoderRoundTripTests.cs        # ทดสอบสร้างภาพ QR / Code 128 จริงแล้วถอดรหัสผ่าน QrDecoderService
+```
+
+---
+
+## Workflow การทำงานของระบบ (End-to-End Workflow)
+
+```mermaid
+flowchart TD
+    A["Start KoroQrScanner.exe"] --> B["Single-Instance Mutex & Load config.json"]
+    B --> C["DirectShow COM: Enumerate Cameras & Select Primary"]
+    C --> D["Register Global Hotkey (Default: F9) & Hide in System Tray (Camera OFF)"]
+    D --> E["User clicks target field (Excel / POS / Web) & presses Hotkey"]
+    E --> F["Open ScannerOverlayForm (WS_EX_NOACTIVATE, keeps cursor focus)"]
+    F --> G["Open Webcam (DSHOW -> MSMF -> ANY) & Read Frame"]
+    G --> H{"ZXing Decode Pass 1 (Raw BGR24)"}
+    H -- "Not found (even frame)" --> I{"ZXing Decode Pass 2 (Grayscale + CLAHE)"}
+    I -- "Not found" --> G
+    H -- "Decoded" --> J["CodeParserService.Parse()"]
+    I -- "Decoded" --> J
+    J --> K["HistoryService: Check Duplicate & Save Entry"]
+    K --> L["Format Template -> Ordered OutputSteps (Text / Key / Delay)"]
+    L --> M["Close Webcam & Hide Overlay"]
+    M --> N["AutoTypeService.Execute() -> SendInput Unicode / Clipboard to Target Field"]
+    N --> D
+```
+
+---
+
+## How Logic Is Working (เจาะลึกการทำงานของแต่ละโมดูล)
+
+### 1. Primary Webcam Discovery (`CameraDiscoveryService.cs`)
+- **DirectShow COM 1-to-1 Mapping:** เรียกใช้ `ICreateDevEnum` (`CLSID_VideoInputDeviceCategory`) เพื่ออ่าน `FriendlyName` และ `DevicePath` ของกล้องทุกตัวในลำดับ Index (`0, 1, 2, ...`) ที่ตรงกับ DirectShow backend ของ OpenCV
+- **Virtual Camera Filtering & Priority Scoring:** ตรวจสอบชื่อและ `DevicePath` เทียบกับคีย์เวิร์ดกล้องเสมือน (เช่น `obs`, `virtual`, `droidcam`, `nvidia broadcast`, `snap camera`, `manycam`, `iriun`) แล้วให้คะแนน:
+  - `Integrated` = `100`
+  - `USB Webcam` (`usb#` / `vid_`) = `90`
+  - `Video Device` (กล้องจริงอื่นๆ) = `75`
+  - `Virtual Camera` = `10`
+- **Preferred + Auto-Fallback:** หากผู้ใช้ล็อกกล้องไว้ใน `config.json` จะใช้กล้องที่ตรงกับ `DevicePath` นั้นก่อน แต่หากกล้องนั้นถูกถอดออก ระบบจะสลับไปใช้กล้องที่คะแนนสูงสุดโดยอัตโนมัติ
+- **Capture Backend Fallback:** เมื่อเปิดกล้องด้วย `OpenCapture(index)` จะลอง `VideoCaptureAPIs.DSHOW` ก่อน แล้วค่อย fallback ไป `MSMF` และ `ANY` พร้อมตั้งความละเอียดเป้าหมาย `1280x720`
+
+### 2. Multi-Pass QR & Barcode Decoding (`QrDecoderService.cs`)
+- ตั้งค่า `ZXing.Net` `BarcodeReaderGeneric` ด้วย `TryHarder = true`, `TryInverted = true`, `AutoRotate = true` และ `PureBarcode = false`
+- **Pass 1 (Fast Path):** แปลง `OpenCvSharp.Mat` (`BGR24`) เป็น byte array แบบ contiguous แล้วส่งเข้า `RGBLuminanceSource(buffer, width, height, BGR24)`
+- **Pass 2 (Glare & Low-Contrast Path):** ในเฟรมสลับ (`_frameCounter % 2 == 0`) หาก Pass 1 อ่านไม่ติด จะแปลงภาพเป็น Grayscale แล้วใช้ `Cv2.CreateCLAHE(clipLimit: 2.5, tileGridSize: 8x8)` เพิ่มความคมชัดเฉพาะจุด ช่วยให้สแกน QR บนหน้าจอมือถือที่มีแสงสะท้อนหรือสลิปที่สีจางติดง่ายขึ้น
+
+### 3. Format-Aware Parsing & Template Engine (`CodeParserService.cs`)
+ฟังก์ชัน `Parse(rawText, barcodeFormat)` ตรวจจับรูปแบบข้อมูลตามลำดับความเฉพาะเจาะจง:
+1. **Thai Bill Payment (`ThaiBillPayment`):** หากขึ้นต้นด้วย `|` จะแยกบรรทัดด้วย `\r`/`\n` เพื่อดึง `tax_id` (13 หลักแรก), `suffix`, `ref1`, `ref2` และแปลงยอดเงินจากหน่วยสตางค์เป็นทศนิยม 2 ตำแหน่ง
+2. **Thai Bank Slip MiniQR (`ThaiBankSlip`):** Parse โครงสร้าง EMVCo TLV ชั้นนอก แล้วตรวจว่า Tag `00` มี Sub-TLV ที่ Subtag `00 == "000001"` พร้อม Subtag `01` (รหัสธนาคาร 3 หลัก) และ `02` (Transaction Ref) จากนั้นแมปชื่อธนาคารจากตาราง 19 ธนาคารไทย และตรวจ **CRC16-CCITT** ที่ Tag `91`
+3. **PromptPay / EMVCo Merchant QR (`PromptPayQR`):** Parse EMVCo TLV ที่ Tag `00 == "01"` ดึงข้อมูลบัญชีจาก Tag `29` (PromptPay) หรือ Tag `30` (Bill Payment) ร่วมกับ Tag `54` (`amount`), Tag `53` (`currency`), Tag `59` (`merchant_name`) และตรวจ CRC16 ที่ Tag `63`
+4. **Generic QR / 1D Barcode (`Generic`):** เก็บ `raw`, `format`, `timestamp` และหากเป็น URL (`http`/`https`) จะแยก `url_host` ให้อัตโนมัติ
+
+จากนั้น `FormatTemplate(template, result)` ใช้ Regex `\{([^}]+)\}` แปลง Template เป็นลำดับ `OutputStep` ได้แก่ `Text` (ข้อความ), `Key` (`{TAB}`, `{ENTER}`, `{ESC}`, `{SPACE}`) และ `Delay` (`{DELAY:ms}`)
+
+### 4. Focus-Preserving Overlay & Unicode Auto-Type (`ScannerOverlayForm.cs` & `AutoTypeService.cs`)
+- **ไม่แย่ง Focus:** `ScannerOverlayForm` override `ShowWithoutActivation => true` และเพิ่ม Window Style `WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` ทำให้ Windows คง Focus ไว้ที่ช่องกรอกข้อมูลของโปรแกรมปลายทางตลอดเวลาที่กล้องเปิดอยู่
+- **พิมพ์ไม่เพี้ยนทุกภาษา:** เมื่อสแกนติดและปิดกล้องแล้ว `AutoTypeService` จะรอ ~80ms จากนั้นใช้ Win32 `SendInput` ส่ง `KEYEVENTF_UNICODE` สำหรับข้อความ (พิมพ์ได้ทั้งไทยและอังกฤษไม่ขึ้นกับภาษาแป้นพิมพ์) และ Virtual Key สำหรับ `{TAB}` / `{ENTER}` (หรือใช้ `Ctrl+V` / Clipboard ตาม `OutputMode` ที่เลือก)
+
+### 5. Global Hotkey & Duplicate Guard (`GlobalHotkeyService.cs` & `HistoryService.cs`)
+- **Global Hotkey:** สร้าง Hidden `NativeWindow` เพื่อลงทะเบียนคีย์ลัดผ่าน Win32 `RegisterHotKey` พร้อมแฟล็ก `MOD_NOREPEAT` (`0x4000`) และดักข้อความ `WM_HOTKEY` (`0x0312`) จึงรองรับทั้งปุ่มเดี่ยว (`F9`) และ Combination (`Ctrl + Shift + Q`) ได้ทั่วทั้งระบบ
+- **Duplicate Detection:** ทุกครั้งที่สแกนสำเร็จจะสร้าง `UniqueKey` (เช่น `SLIP:004:20261215...`) และตรวจเทียบกับประวัติใน `history.json` (เก็บล่าสุด 500 รายการ) หากซ้ำภายใน `DuplicateWindowMinutes` จะแจ้งเตือนผ่าน System Tray ทันที
+
+---
+
 ## Features
 
 1. **Smart Primary Webcam Discovery (หากล้องหลักได้ทุกเครื่อง):**
