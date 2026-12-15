@@ -127,6 +127,94 @@ flowchart TD
 
 ---
 
+## Function-by-Function Reference
+
+### `Program.cs`
+- `Main(string[] args)`: Supports `--list-cameras` CLI inspection, enforces single-instance execution via a named `Mutex` (`Global\KoroQrScanner_SingleInstance`), attaches global exception handlers, and starts `TrayApplicationContext`.
+- `HandleFatalException(Exception ex)`: Appends stack traces to `%LocalAppData%\KoroQrScanner\crash.log` and displays an error dialog with a Visual C++ Redistributable hint if `OpenCvSharpExtern` fails to load.
+
+### `Models/AppConfig.cs`
+- `CreateDefaultTemplates()`: Returns the default `Dictionary<string, string>` mapping `ThaiBankSlip`, `PromptPayQR`, `ThaiBillPayment`, and `Generic` to their initial auto-type templates.
+- `GetTemplateOrDefault(string codeType)`: Retrieves the user-customized template for a given code type, falling back to the built-in default if blank or missing.
+
+### `Services/CameraDiscoveryService.cs`
+- `EnumerateCameras()`: Uses DirectShow COM (`ICreateDevEnum` / `IEnumMoniker`) to enumerate video input devices in exact OS index order and read each device's `FriendlyName` and `DevicePath`.
+- `ClassifyCamera(int index, string name, string devicePath)`: Classifies a camera as `Integrated`, `USB Webcam`, `Video Device`, or `Virtual Camera` and assigns its `PriorityScore`.
+- `SelectPrimaryCamera(IReadOnlyList<CameraDeviceInfo> cameras, string? preferredDevicePath)`: Pure selection method that returns the saved preferred camera when connected, or falls back to the highest-priority physical camera.
+- `OpenCapture(int index)`: Opens an OpenCV `VideoCapture` trying `DSHOW`, then `MSMF`, then `ANY`, configuring a `1280x720` target frame size.
+- `ReadProperty(IMoniker moniker, string propertyName)`: Binds to the DirectShow `IPropertyBag` to safely read string properties (`FriendlyName`, `DevicePath`) and releases COM references.
+
+### `Services/QrDecoderService.cs`
+- `DecodeFrame(Mat bgrFrame, bool allowEnhancedPass)`: Runs Pass 1 raw decoding on every frame and Pass 2 Grayscale + CLAHE contrast enhancement on every alternate frame when Pass 1 returns nothing.
+- `DecodeBgrMat(Mat bgrMat)`: Copies `BGR24` pixel bytes into `RGBLuminanceSource` and invokes `ZXing.Net` `BarcodeReaderGeneric.Decode`.
+
+### `Services/CodeParserService.cs`
+- `Parse(string rawText, string barcodeFormat)`: Detects the payload format (`ThaiBillPayment`, `ThaiBankSlip`, `PromptPayQR`, or `Generic`) and populates `Fields`, `UniqueKey`, and `Summary`.
+- `BuildThaiBankSlipResult(...)`: Extracts 3-digit bank code, maps short/Thai bank names, extracts `trans_ref` and country code, and validates tag `91` CRC16.
+- `BuildPromptPayResult(...)`: Extracts PromptPay / biller ID from Tag `29` or `30`, `amount` (Tag `54`), `currency` (Tag `53`), `merchant_name` (Tag `59`), and validates Tag `63` CRC16.
+- `ParseThaiBillPayment(...)`: Splits `|`-prefixed bill payment strings by line breaks into `tax_id`, `suffix`, `ref1`, `ref2`, and satang-to-baht `amount`.
+- `TryParseTlv(string payload, out Dictionary<string, string> tags)`: Parses standard 2-digit-tag / 2-digit-length EMVCo TLV strings.
+- `ValidateCrc16IfPresent(string payload, string crcTag)` & `ComputeCrc16Ccitt(byte[] bytes)`: Computes CRC16-CCITT (`0x1021`, init `0xFFFF`) and compares against the trailing 4-hex-digit checksum.
+- `FormatTemplate(string template, ParsedCodeResult result)`: Parses `{field}`, `{TAB}`, `{ENTER}`, `{ESC}`, `{SPACE}`, and `{DELAY:ms}` tokens into ordered `OutputStep` items.
+- `FormatTemplatePreviewText(string template, ParsedCodeResult result)`: Renders a human-readable preview string of `OutputStep` items for the Test Parser UI.
+
+### `Services/GlobalHotkeyService.cs`
+- `Register(uint modifiers, Keys key, out string errorMessage)`: Unregisters any previous hotkey and calls Win32 `RegisterHotKey` with `MOD_NOREPEAT`, returning conflict errors (`Win32 Error 1409`).
+- `Unregister()`: Calls Win32 `UnregisterHotKey` when registered.
+- `WndProc(ref Message m)`: Intercepts `WM_HOTKEY` (`0x0312`) messages on the hidden `NativeWindow` and fires `HotkeyPressed` unless `IsPaused` is true.
+- `FormatHotkey(uint modifiers, Keys key)` & `IsModifierOnlyKey(Keys key)`: Formats modifier+key combinations into display strings and ignores standalone modifier key presses in the Key Recorder.
+- `Dispose()`: Unregisters the hotkey and destroys the hidden native window handle.
+
+### `Services/AutoTypeService.cs`
+- `Execute(IReadOnlyList<OutputStep> steps, OutputMode mode)`: Dispatches `OutputStep` items using `AutoTypeUnicode` (`SendInput`), `ClipboardPaste` (`Ctrl+V`), or `CopyOnly`.
+- `PasteTextViaClipboard(string text)`: Copies a text segment to the Windows clipboard and sends `Ctrl+V`.
+- `SendUnicodeString(string text)`: Builds paired key-down/key-up `INPUT` structs with `KEYEVENTF_UNICODE` and dispatches them via Win32 `SendInput`.
+- `SendVirtualKey(ushort vk)` & `SendKeyCombo(ushort modifierVk, ushort keyVk)`: Sends virtual key presses (`Tab`, `Return`, `Escape`, `Space`, `Ctrl+V`) via `SendInput`.
+
+### `Services/ConfigService.cs` & `Services/HistoryService.cs`
+- `ConfigService.Load()` & `ConfigService.Save(AppConfig config)`: Reads/writes `%LocalAppData%\KoroQrScanner\config.json` and syncs the Windows Startup setting.
+- `ConfigService.ApplyAutoStart(bool enable)`: Adds or removes `KoroQrScanner` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- `HistoryService.IsDuplicateRecent(...)`, `Add(...)`, `Clear()`, `Load()`, `Save()`: Maintains the last 500 scans in `%LocalAppData%\KoroQrScanner\history.json` and checks `UniqueKey` collisions within `DuplicateWindowMinutes`.
+
+### `UI/TrayApplicationContext.cs`
+- `BuildContextMenu()` & `RebuildCameraSubMenu()`: Constructs the System Tray menu and dynamically populates detected webcams on menu open.
+- `RefreshCameras()`: Re-enumerates DirectShow cameras and resolves `_activeCamera`.
+- `UpdateHotkey(...)`, `TogglePauseHotkey()`, & `UpdateTrayTooltip()`: Updates hotkey registration, pause state, and the 63-char tray tooltip text.
+- `TriggerScan()`: Opens `ScannerOverlayForm` (or closes it if already open).
+- `OnCodeScanned(...)`: Checks duplicate history, logs the scan, shows a tray balloon, formats the active template, and invokes `AutoTypeService.Execute`.
+- `ShowSettingsForm()`, `SaveConfig(...)`, `ExitApplication()`, & `CreateQrTrayIcon()`: Manages the settings window lifecycle, persists config, cleans up tray/hotkey resources on exit, and renders the programmatic tray icon.
+
+### `UI/ScannerOverlayForm.cs`
+- `ShowWithoutActivation` & `CreateParams`: Overrides activation behavior and sets `WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` so the overlay never steals focus.
+- `OnPaint(...)` & `PreviewBox_Paint(...)`: Draws the status border color (blue while scanning, green on success) and centered QR corner reticle.
+- `StartScanning()` & `CaptureLoop(CancellationToken token)`: Runs background webcam capture, feeds frames to `QrDecoderService`, updates the preview `PictureBox`, plays `SystemSounds.Asterisk` on decode, and fires `CodeScanned`.
+- `StopAndClose()` & `CleanupCapture()`: Cancels the capture loop, stops the timeout timer, and disposes preview bitmaps.
+
+### `UI/MainSettingsForm.cs`
+- `BuildCameraTab()`, `LoadCamerasToGrid()`, `TogglePreview()`, `StopPreview()`: Displays enumerated cameras, handles preferred-camera pinning, and runs live camera preview inside the settings tab.
+- `BuildHotkeyTab()` & `HotkeyBox_KeyDown(...)`: Captures single keys or modifier combinations and applies them via `TrayApplicationContext.UpdateHotkey`.
+- `BuildTemplateTab()` & `UpdateTestParserOutput()`: Configures `OutputMode`, edits per-format templates with clickable tag buttons, and live-renders Test Parser output.
+- `BuildHistoryAndGeneralTab()` & `RefreshHistoryGrid()`: Configures timeout, sound, duplicate warning, and Run at Startup, and displays/copies/clears scan history.
+
+---
+
+## Code Review
+
+### Strengths
+- **Testable Core Separation:** Pure domain logic (`CameraDiscoveryService.SelectPrimaryCamera`, `CodeParserService.Parse`, `CodeParserService.FormatTemplate`) is cleanly decoupled from WinForms and Win32 P/Invoke, allowing 14 xUnit unit and round-trip decoding tests to run without hardware dependencies.
+- **Deterministic Camera Discovery:** Enumerating cameras via DirectShow `ICreateDevEnum` guarantees index alignment with OpenCV's `DSHOW` backend while prioritizing physical cameras over virtual ones.
+- **Focus & Input Safety:** Combining `WS_EX_NOACTIVATE` with `KEYEVENTF_UNICODE` `SendInput` solves both focus loss and Thai/English keyboard layout mismatches reliably.
+- **Explicit Resource Management:** COM pointers (`IMoniker`, `IPropertyBag`, `IEnumMoniker`, `ICreateDevEnum`) are explicitly released via `Marshal.ReleaseComObject`, and OpenCV `Mat` / `VideoCapture` instances are scoped with `using`.
+
+### Technical Findings & Improvement Opportunities
+- **STA Thread Requirement for Clipboard (`AutoTypeService.Execute`):** `TrayApplicationContext.OnCodeScanned` invokes `AutoTypeService.Execute` inside `Task.Run(...)` (an MTA threadpool thread). While `AutoTypeUnicode` (`SendInput`) works on any thread, `Clipboard.SetText` in `ClipboardPaste` and `CopyOnly` modes requires an STA thread and should be marshaled back to the WinForms UI thread or a dedicated STA thread.
+- **Per-Frame Allocation in `QrDecoderService.DecodeBgrMat`:** The current implementation calls `bgrMat.IsContinuous() ? bgrMat.Clone() : bgrMat.Clone()` (cloning even when already continuous) and allocates a new `byte[]` on every frame. Skipping the clone for continuous matrices and renting buffers from `ArrayPool<byte>` would reduce GC pressure during continuous scanning.
+- **UI Frame Backpressure (`ScannerOverlayForm.CaptureLoop`):** Frames are pushed via `BeginInvoke` every ~33ms without an in-flight guard; if the UI thread stalls briefly, multiple queued `Bitmap` instances can accumulate before disposal.
+- **Native HICON Cleanup (`TrayApplicationContext.CreateQrTrayIcon`):** `bmp.GetHicon()` allocates a native Win32 icon handle that is not explicitly destroyed with `DestroyIcon` on application exit (a minor one-time GDI handle leak).
+- **Single-Value TLV Dictionary (`CodeParserService.TryParseTlv`):** Storing parsed TLV tags in `Dictionary<string, string>` works cleanly for BOT MiniQR and PromptPay payloads, though any non-standard EMVCo payload containing repeated tag IDs would overwrite earlier values.
+
+---
+
 ## Features
 
 - **Automatic Primary Webcam Selection:** Filters out virtual cameras and remembers your preferred `DevicePath` with automatic fallback.
